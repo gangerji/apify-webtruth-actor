@@ -39,3 +39,15 @@ and via DNS-rebinding checks on resolved A/AAAA records.
 ## Notes
 - SSL result means the HTTPS handshake succeeded; certificate issuer/expiry are not checked.
 - Also available as an x402/MCP API for AI agents: https://webtruth.carisdevil.workers.dev
+
+## Pricing (pay per event)
+
+Charged only on success: `Actor.charge()` is called after the result is stored. Input errors, blocked hosts, and failed runs are never charged.
+
+Define these events in Apify Console (Publication > Monetization > Pay per event) with prices matching the event names used in code:
+
+| Event | Trigger | Suggested price |
+| --- | --- | --- |
+| `domain-intel` | Successful domain-intel result | $0.01 |
+| `agent-readiness` | Successful agent-readiness result | $0.015 |
+| `verify-citations` | Successful verify-citations result | $0.02 |
