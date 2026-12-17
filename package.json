@@ -1,0 +1,13 @@
+{
+  "name": "webtruth",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "WebTruth Apify Actor: domain intel, agent readiness, citation verification",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "node src/main.js"
+  },
+  "dependencies": {
+    "apify": "^3.0.0"
+  }
+}
