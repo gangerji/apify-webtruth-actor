@@ -1,5 +1,5 @@
 import { Actor } from 'apify';
-import { domainIntel, agentReadiness, verifyCitations } from './core.js';
+import { domainIntel, agentReadiness, verifyCitations, verifyAcademic, validateToolInput } from './core.js';
 
 // Pay-per-event: charge ONLY after a successful result has been stored.
 // Input errors, blocked hosts, and any thrown failure (4xx/5xx equivalent)
@@ -10,6 +10,7 @@ const CHARGE_EVENTS = {
     'domain-intel': 'domain-intel',
     'agent-readiness': 'agent-readiness',
     'verify-citations': 'verify-citations',
+    'verify-academic': 'verify-academic',
 };
 
 async function chargeOnSuccess(mode) {
@@ -45,8 +46,21 @@ try {
             throw new Error('citations array is required for verify-citations mode (1-10 entries of {url, claim_or_quote})');
         }
         result = await verifyCitations({ items });
+    } else if (mode === 'verify-academic') {
+        // Single: {doi} | {arxiv_id} | {citation} | {title, authors, year}.
+        // Batch: {items: [...]} (max 5; extra entries are ignored, matching the Worker).
+        // Note: `items` here holds academic entries, unlike verify-citations
+        // where `citations` (or `items`) holds {url, claim_or_quote} entries.
+        const payload = {
+            doi: input.doi, arxiv_id: input.arxiv_id, citation: input.citation,
+            title: input.title, authors: input.authors, year: input.year,
+            items: input.items,
+        };
+        // Throws on empty/invalid input before any charge can happen.
+        validateToolInput('verify_academic', payload);
+        result = await verifyAcademic(payload);
     } else {
-        throw new Error(`unknown mode: ${mode} (expected domain-intel, agent-readiness, or verify-citations)`);
+        throw new Error(`unknown mode: ${mode} (expected domain-intel, agent-readiness, verify-citations, or verify-academic)`);
     }
 
     // Store the result first, then charge: a crash before this point

@@ -1,5 +1,5 @@
 // WebTruth core logic ported from Cloudflare Worker (x402 payment excluded).
-const UA = "WebTruth-Apify-Actor/1.0";
+const UA = "WebTruth-Apify-Actor/1.1";
 
 // ---------- SSRF guard ----------
 // Block loopback/private/link-local/metadata/reserved hosts before any fetch,
@@ -442,6 +442,324 @@ async function verifyCitations(payload) {
   return { summary, results };
 }
 
+// ---------- tool: verify-academic ----------
+// DOI / arXiv / free-form citation verification against Crossref, OpenAlex,
+// and the arXiv API. Network failure alone never yields fabricated-likely:
+// that verdict requires the registries to actually answer "not found".
+function normalizeDoi(s) {
+  if (typeof s !== "string") return null;
+  let d = s.trim().replace(/^https?:\/\/(?:dx\.)?doi\.org\//i, "").replace(/^doi:\s*/i, "").replace(/\s+/g, "");
+  d = d.replace(/[.,;]+$/, "");
+  return /^10\.\d{4,9}\/\S+$/.test(d) ? d.toLowerCase() : null;
+}
+function normalizeArxivId(s) {
+  if (typeof s !== "string") return null;
+  let a = s.trim().replace(/^arxiv:\s*/i, "")
+    .replace(/^https?:\/\/(?:www\.)?arxiv\.org\/(?:abs|pdf)\//i, "").replace(/\.pdf$/i, "");
+  if (/^\d{4}\.\d{4,5}(?:v\d+)?$/.test(a)) return a.replace(/v\d+$/, "");
+  if (/^[a-z-]+(?:\.[a-z-]+)?\/\d{7}(?:v\d+)?$/i.test(a)) return a.replace(/v\d+$/, "");
+  return null;
+}
+function titleTokens(s) {
+  return new Set(String(s || "").toLowerCase().replace(/[^a-z0-9가-힣\s]/g, " ")
+    .split(/\s+/).filter((w) => w.length > 2));
+}
+function titleSimilarity(a, b) {
+  const ta = titleTokens(a), tb = titleTokens(b);
+  if (!ta.size || !tb.size) return 0;
+  let inter = 0;
+  for (const t of ta) if (tb.has(t)) inter++;
+  const jaccard = inter / (ta.size + tb.size - inter);
+  const contain = Math.max(inter / ta.size, inter / tb.size);
+  return Math.round(Math.max(jaccard, 0.4 * jaccard + 0.6 * contain) * 1000) / 1000;
+}
+function surnameOf(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  if (s.includes(",")) return s.split(",")[0].trim().toLowerCase();
+  const parts = s.split(/\s+/).filter(Boolean);
+  return (parts[parts.length - 1] || "").toLowerCase().replace(/[^a-z가-힣-]/g, "");
+}
+function parseAuthorsField(a) {
+  if (!a) return [];
+  if (Array.isArray(a)) return a.map((x) => String(x)).filter(Boolean);
+  return String(a).split(/;|\band\b/i).map((s) => s.trim()).filter(Boolean);
+}
+function crossrefCandidate(w) {
+  const year = w.issued?.["date-parts"]?.[0]?.[0]
+    || w["published-print"]?.["date-parts"]?.[0]?.[0]
+    || w["published-online"]?.["date-parts"]?.[0]?.[0] || null;
+  return {
+    doi: w.DOI ? String(w.DOI).toLowerCase() : null, arxiv_id: null,
+    title: (Array.isArray(w.title) && w.title[0]) || "",
+    authors: (w.author || []).map((a) => a.family ? [a.given, a.family].filter(Boolean).join(" ") : a.name || "").filter(Boolean),
+    year, venue: (Array.isArray(w["container-title"]) && w["container-title"][0]) || w.publisher || "",
+    type: w.type || "", url: w.URL || (w.DOI ? `https://doi.org/${w.DOI}` : null),
+  };
+}
+function crossrefRetraction(w) {
+  // Returns {retracted, corrected, reasons[]} for one Crossref work record.
+  const reasons = [];
+  let retracted = false, corrected = false;
+  const rel = w.relation || {};
+  if (Array.isArray(rel["is-retracted-by"]) && rel["is-retracted-by"].length) {
+    retracted = true;
+    reasons.push(`crossref is-retracted-by ${rel["is-retracted-by"].map((r) => r.id).filter(Boolean).join(", ")}`);
+  }
+  for (const key of ["update-to", "updated-by"]) {
+    for (const u of Array.isArray(w[key]) ? w[key] : []) {
+      const t = String(u.type || "").toLowerCase();
+      if (t === "retraction") { retracted = true; reasons.push(`crossref ${key}: retraction ${u.doi || ""}`.trim()); }
+      else if (t === "correction" || t === "corrigendum" || t === "erratum") {
+        corrected = true; reasons.push(`crossref ${key}: ${t} ${u.doi || ""}`.trim());
+      }
+    }
+  }
+  const title = (Array.isArray(w.title) && w.title[0]) || "";
+  if (/^RETRACTED\b/i.test(title.trim())) { retracted = true; reasons.push("title prefixed RETRACTED"); }
+  return { retracted, corrected, reasons };
+}
+function openalexCandidate(w) {
+  return {
+    doi: w.doi ? String(w.doi).replace(/^https?:\/\/doi\.org\//i, "").toLowerCase() : null,
+    arxiv_id: null, title: w.title || w.display_name || "",
+    authors: (w.authorships || []).map((a) => a.author?.display_name || "").filter(Boolean),
+    year: w.publication_year || null,
+    venue: w.primary_location?.source?.display_name || "",
+    type: w.type || "", url: w.doi || w.id || null,
+  };
+}
+function arxivEntry(xml, arxivId) {
+  const m = String(xml || "").match(/<entry\b[\s\S]*?<\/entry>/i);
+  if (!m) return null;
+  const entry = m[0];
+  const clean = (s) => stripHtml(String(s || "")).replace(/\s+/g, " ").trim();
+  const pick = (re) => clean(entry.match(re)?.[1]);
+  const title = pick(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const summary = pick(/<summary\b[^>]*>([\s\S]*?)<\/summary>/i);
+  const comment = pick(/<arxiv:comment\b[^>]*>([\s\S]*?)<\/arxiv:comment>/i);
+  const published = pick(/<published\b[^>]*>([\s\S]*?)<\/published>/i);
+  const authors = [...entry.matchAll(/<author\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)<\/name>[\s\S]*?<\/author>/gi)]
+    .map((x) => clean(x[1])).filter(Boolean);
+  const withdrawn = /\bwithdrawn\b/i.test(comment)
+    || /^(?:this paper has been|paper)\s+withdrawn/i.test(summary)
+    || /\bwithdrawn\b/i.test(title);
+  return {
+    candidate: { doi: null, arxiv_id: arxivId, title, authors,
+      year: published ? Number(published.slice(0, 4)) || null : null,
+      venue: "arXiv", type: "preprint", url: `https://arxiv.org/abs/${arxivId}` },
+    withdrawn,
+  };
+}
+async function verifyAcademicOne(input) {
+  input = input || {};
+  const citation = input.citation ? String(input.citation).slice(0, 2000) : null;
+  const claim = {
+    title: input.title ? String(input.title) : null,
+    authors: parseAuthorsField(input.authors),
+    year: input.year ? Number(input.year) || null
+      : (citation?.match(/\b(?:19|20)\d{2}\b/) ? Number(citation.match(/\b(?:19|20)\d{2}\b/)[0]) : null),
+    doi: normalizeDoi(input.doi) || (citation ? normalizeDoi(citation.match(/10\.\d{4,9}\/[^\s"'<>]+/)?.[0] || "") : null),
+    arxiv_id: normalizeArxivId(input.arxiv_id)
+      || (citation ? normalizeArxivId(citation.match(/arxiv[:\s]*(\d{4}\.\d{4,5})/i)?.[1] || "") : null),
+    citation,
+  };
+  if (!claim.doi && !claim.arxiv_id && !claim.citation && !claim.title)
+    throw new Error("provide doi, arxiv_id, citation, or title (+authors/year)");
+
+  const checks = [], sources = [], candidates = [];
+  let netErrors = 0, directVerified = false;
+  async function fetchJson(url) {
+    try {
+      const r = await fetchTimeout(url, { headers: { Accept: "application/json" } }, 12000);
+      if (r.status === 404) return { notFound: true };
+      if (r.status === 429 || r.status >= 500) { netErrors++; return { error: true }; }
+      if (!r.ok) return { notFound: true };
+      return { data: await r.json() };
+    } catch { netErrors++; return { error: true }; }
+  }
+
+  if (claim.doi) {
+    sources.push(`crossref:works/${claim.doi}`, `openalex:works/doi:${claim.doi}`);
+    const [cr, oa] = await Promise.all([
+      fetchJson(`https://api.crossref.org/works/${encodeURIComponent(claim.doi)}`),
+      fetchJson(`https://api.openalex.org/works/https://doi.org/${claim.doi}`),
+    ]);
+    const crWork = cr.data?.message || null;
+    if (crWork) {
+      directVerified = true;
+      const r = crossrefRetraction(crWork);
+      candidates.push({ source: "crossref", cand: crossrefCandidate(crWork),
+        retracted: r.retracted || !!oa.data?.is_retracted, corrected: r.corrected,
+        reasons: [...r.reasons, ...(oa.data?.is_retracted ? ["openalex is_retracted"] : [])] });
+      checks.push({ id: "doi-exists", label: "DOI exists", status: "pass",
+        detail: `Crossref has ${claim.doi}`, fix: null });
+    } else if (oa.data) {
+      directVerified = true;
+      candidates.push({ source: "openalex", cand: openalexCandidate(oa.data),
+        retracted: !!oa.data.is_retracted, corrected: false,
+        reasons: oa.data.is_retracted ? ["openalex is_retracted"] : [] });
+      checks.push({ id: "doi-exists", label: "DOI exists", status: "pass",
+        detail: `OpenAlex has ${claim.doi} (not in Crossref)`, fix: null });
+    } else if (cr.notFound && oa.notFound) {
+      checks.push({ id: "doi-exists", label: "DOI exists", status: "fail",
+        detail: `Neither Crossref nor OpenAlex knows ${claim.doi}`,
+        fix: "Check the DOI for typos; an unregistered DOI is a fabrication signal." });
+    } else {
+      checks.push({ id: "doi-exists", label: "DOI exists", status: "warn",
+        detail: "Registry lookup failed (network/rate limit)", fix: "Retry later." });
+    }
+  }
+
+  if (claim.arxiv_id) {
+    sources.push(`arxiv:id_list=${claim.arxiv_id}`);
+    let res = null;
+    try {
+      const r = await fetchTimeout(
+        `https://export.arxiv.org/api/query?id_list=${encodeURIComponent(claim.arxiv_id)}`, {}, 12000);
+      if (r.status === 429 || r.status >= 500) { netErrors++; }
+      else if (r.ok) res = await r.text();
+      else if (r.status !== 404) netErrors++;
+    } catch { netErrors++; }
+    const parsed = res ? arxivEntry(res, claim.arxiv_id) : null;
+    if (parsed) {
+      directVerified = true;
+      candidates.push({ source: "arxiv", cand: parsed.candidate,
+        retracted: parsed.withdrawn, corrected: false,
+        reasons: parsed.withdrawn ? ["arXiv paper withdrawn"] : [] });
+      checks.push({ id: "arxiv-exists", label: "arXiv ID exists", status: "pass",
+        detail: `arXiv has ${claim.arxiv_id}`, fix: null });
+    } else if (res !== null) {
+      checks.push({ id: "arxiv-exists", label: "arXiv ID exists", status: "fail",
+        detail: `arXiv returned no entry for ${claim.arxiv_id}`,
+        fix: "Check the arXiv ID; a nonexistent ID is a fabrication signal." });
+    } else {
+      checks.push({ id: "arxiv-exists", label: "arXiv ID exists", status: "warn",
+        detail: "arXiv API unreachable", fix: "Retry later." });
+    }
+  }
+
+  const searchQuery = claim.citation
+    || (claim.title && !claim.doi && !claim.arxiv_id
+      ? [claim.title, claim.authors.join(" "), claim.year].filter(Boolean).join(" ") : null);
+  if (searchQuery) {
+    sources.push("crossref:query.bibliographic", "openalex:search");
+    const [cr, oa] = await Promise.all([
+      fetchJson(`https://api.crossref.org/works?query.bibliographic=${encodeURIComponent(searchQuery)}&rows=5`),
+      fetchJson(`https://api.openalex.org/works?search=${encodeURIComponent(searchQuery)}&per-page=5`),
+    ]);
+    for (const item of cr.data?.message?.items || []) {
+      const r = crossrefRetraction(item);
+      candidates.push({ source: "crossref", cand: crossrefCandidate(item),
+        retracted: r.retracted, corrected: r.corrected, reasons: r.reasons });
+    }
+    for (const item of oa.data?.results || []) {
+      candidates.push({ source: "openalex", cand: openalexCandidate(item),
+        retracted: !!item.is_retracted, corrected: false,
+        reasons: item.is_retracted ? ["openalex is_retracted"] : [] });
+    }
+  }
+
+  // Dedupe by DOI (or title), keeping the record with retraction signals.
+  const byKey = new Map();
+  for (const c of candidates) {
+    const key = c.cand.doi || `t:${c.cand.title.toLowerCase().slice(0, 80)}`;
+    const prev = byKey.get(key);
+    if (!prev || (c.retracted && !prev.retracted)) byKey.set(key, c);
+  }
+  const uniq = [...byKey.values()];
+
+  const haveClaim = !!(claim.title || claim.authors.length || claim.citation);
+  function score(cand) {
+    const titleForMatch = claim.title || claim.citation;
+    const titleSim = titleForMatch && cand.title ? titleSimilarity(titleForMatch, cand.title) : null;
+    let authorMatch = null;
+    if (claim.authors.length && cand.authors.length) {
+      const candSet = new Set(cand.authors.map(surnameOf).filter(Boolean));
+      const claimed = claim.authors.map(surnameOf).filter(Boolean);
+      if (claimed.length && candSet.size)
+        authorMatch = claimed.filter((a) => candSet.has(a)).length / claimed.length;
+    }
+    const yearDiff = claim.year && cand.year ? Math.abs(claim.year - cand.year) : null;
+    return { titleSim, authorMatch, yearDiff };
+  }
+  let best = null;
+  for (const c of uniq) {
+    const s = score(c.cand);
+    const rank = (s.titleSim ?? 0) * 10 + (s.authorMatch ?? 0) * 3
+      + (s.yearDiff === null ? 0 : Math.max(0, 2 - s.yearDiff));
+    if (!best || rank > best.rank) best = { ...c, score: s, rank };
+  }
+
+  const titleThreshold = claim.title ? 0.65 : 0.5; // free-form citation carries extra tokens
+  const strong = !!(best && best.score.titleSim !== null && best.score.titleSim >= titleThreshold
+    && (best.score.authorMatch === null || best.score.authorMatch >= 0.4)
+    && (best.score.yearDiff === null || best.score.yearDiff <= 1));
+
+  let decision, confidence;
+  if (!uniq.length && netErrors > 0) { decision = "unreachable"; confidence = 0.2; }
+  else if (!uniq.length) { decision = "fabricated-likely"; confidence = 0.85; }
+  else if (directVerified && !haveClaim) { decision = "verified"; confidence = 0.95; }
+  else if (strong) { decision = "verified"; confidence = 0.9; }
+  else if (directVerified) { decision = "mismatch"; confidence = 0.8; }
+  else if (best.score.titleSim !== null && best.score.titleSim >= 0.35) { decision = "mismatch"; confidence = 0.7; }
+  else { decision = "fabricated-likely"; confidence = netErrors > 0 ? 0.5 : 0.7; }
+
+  if (best && haveClaim) {
+    const { titleSim, authorMatch, yearDiff } = best.score;
+    if (titleSim !== null) checks.push({ id: "title-match", label: "Title match",
+      status: titleSim >= titleThreshold ? "pass" : titleSim >= 0.35 ? "warn" : "fail",
+      detail: `similarity ${titleSim} vs "${best.cand.title.slice(0, 120)}"`,
+      fix: titleSim >= titleThreshold ? null : "The registered title differs; cite the registered title or check the source." });
+    if (authorMatch !== null) checks.push({ id: "author-match", label: "Author match",
+      status: authorMatch >= 0.5 ? "pass" : "warn",
+      detail: `${Math.round(authorMatch * 100)}% of claimed author surnames on the record`,
+      fix: authorMatch >= 0.5 ? null : "Author list differs from the registered record." });
+    if (yearDiff !== null) checks.push({ id: "year-match", label: "Year match",
+      status: yearDiff <= 1 ? "pass" : "fail",
+      detail: `claimed ${claim.year}, registered ${best.cand.year}`,
+      fix: yearDiff <= 1 ? null : "Publication year differs from the registered record." });
+  }
+  const retracted = !!(best && (decision === "verified" || decision === "mismatch") && best.retracted);
+  const corrected = !!(best && (decision === "verified" || decision === "mismatch") && best.corrected);
+  if (best && (decision === "verified" || decision === "mismatch")) {
+    checks.push({ id: "retraction", label: "Retraction status",
+      status: retracted ? "fail" : corrected ? "warn" : "pass",
+      detail: retracted ? `Retracted: ${best.reasons.join("; ")}`
+        : corrected ? `Correction issued: ${best.reasons.join("; ")}`
+        : "No retraction or correction signals in Crossref/OpenAlex/arXiv",
+      fix: retracted ? "Do not cite as valid evidence; cite the retraction notice instead."
+        : corrected ? "Check the correction before citing affected results." : null });
+  }
+  if (decision === "fabricated-likely") checks.push({ id: "existence", label: "Work exists",
+    status: "fail", detail: "No matching record in Crossref, OpenAlex, or arXiv",
+    fix: "Treat as fabricated until a resolvable DOI/arXiv ID is provided." });
+  if (decision === "unreachable") checks.push({ id: "existence", label: "Work exists",
+    status: "warn", detail: "Registries unreachable; existence not determined", fix: "Retry later." });
+
+  const matched = best && (decision === "verified" || decision === "mismatch") ? best.cand : null;
+  return {
+    decision, confidence, matched,
+    ...(decision === "fabricated-likely" && best ? { closest_candidate: best.cand } : {}),
+    retracted, corrected, checks,
+    fixes: [...new Set(checks.map((c) => c.fix).filter(Boolean))],
+    sources_checked: sources,
+    not_tested: ["full-text content", "journal peer-review quality", "citation context accuracy"],
+  };
+}
+async function verifyAcademic(payload) {
+  if (Array.isArray(payload.items)) {
+    const items = payload.items.slice(0, 5);
+    if (!items.length) throw new Error("items array required (1-5 entries)");
+    const results = await Promise.all(items.map((it) => verifyAcademicOne(it || {})));
+    const summary = { total: results.length, verified: 0, mismatch: 0, "fabricated-likely": 0, unreachable: 0, retracted: 0 };
+    for (const r of results) { summary[r.decision]++; if (r.retracted) summary.retracted++; }
+    return { summary, results };
+  }
+  return verifyAcademicOne(payload);
+}
+
+
 // Validate targets before the payment gate so blocked/invalid requests
 // are rejected with 400 and never charged.
 function validateToolInput(name, args) {
@@ -455,13 +773,23 @@ function validateToolInput(name, args) {
       try { normalizeUrl(item?.url); }
       catch (e) { if (/^blocked private/.test(e.message)) throw e; /* other invalid URLs stay per-item dead_url */ }
     }
+  } else if (name === "verify_academic") {
+    const items = Array.isArray(payload.items) ? payload.items.slice(0, 5) : [payload];
+    if (!items.length) throw new Error("items array required (1-5 entries)");
+    for (const it of items) {
+      const has = it && (normalizeDoi(it.doi) || normalizeArxivId(it.arxiv_id)
+        || (typeof it.citation === "string" && it.citation.trim())
+        || (typeof it.title === "string" && it.title.trim()));
+      if (!has) throw new Error("provide doi, arxiv_id, citation, or title (+authors/year)");
+    }
   }
 }
 const PATH_TO_TOOL = {
   "/v1/domain-intel": "inspect_domain_intel",
   "/v1/agent-readiness": "audit_agent_readiness",
   "/v1/verify-citations": "verify_citations",
+  "/v1/verify-academic": "verify_academic",
 };
 
 
-export { domainIntel, agentReadiness, verifyCitations, validateToolInput, normalizeDomain, normalizeUrl };
+export { domainIntel, agentReadiness, verifyCitations, verifyAcademic, validateToolInput, normalizeDomain, normalizeUrl };
