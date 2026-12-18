@@ -28,6 +28,25 @@ Input:
 Up to 10 citations. Each result: `verified` / `partial` / `not_found` / `dead_url`,
 token match score, matched snippet, page title, final URL after redirects.
 
+### `verify-academic`
+Input (one of):
+```json
+{ "mode": "verify-academic", "doi": "10.1038/nature12373" }
+{ "mode": "verify-academic", "arxiv_id": "1706.03762" }
+{ "mode": "verify-academic", "citation": "Vaswani et al. (2017). Attention Is All You Need. arXiv:1706.03762" }
+{ "mode": "verify-academic", "title": "Attention Is All You Need", "authors": ["Vaswani", "Shazeer"], "year": 2017 }
+{ "mode": "verify-academic", "items": [{ "doi": "10.1038/nature12373" }, { "arxiv_id": "1706.03762" }] }
+```
+Academic citation verification against Crossref, OpenAlex, and the arXiv API:
+DOI/arXiv existence, title/author/year match, and retraction/correction check.
+Each result: `verified` / `mismatch` / `fabricated-likely` / `unreachable`,
+confidence, matched record, `retracted`/`corrected` flags, per-check detail and
+fixes. Batch `items` accepts up to 5 entries (extra entries are ignored) and
+returns a summary plus per-item results. Note `items` here holds academic
+entries — it is not the `citations` field used by `verify-citations`.
+Network failure alone never yields `fabricated-likely`; that verdict requires
+the registries to actually answer "not found".
+
 ## Output
 Results are pushed to the dataset and saved as `OUTPUT` in the key-value store.
 
@@ -51,3 +70,9 @@ Define these events in Apify Console (Publication > Monetization > Pay per event
 | `domain-intel` | Successful domain-intel result | $0.01 |
 | `agent-readiness` | Successful agent-readiness result | $0.015 |
 | `verify-citations` | Successful verify-citations result | $0.02 |
+| `verify-academic` | Successful verify-academic result | $0.02 |
+
+> **Deployment hold (v1.1):** the `verify-academic` mode is prepared locally
+> only. Do not deploy or publish this version until the Apify listing checks
+> for this Actor have finished, and create the `verify-academic` pay-per-event
+> ($0.02) in Apify Console before the first paid run.
